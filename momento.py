@@ -79,27 +79,37 @@ class ToolTip:
     def __init__(self, widget):
         self.widget = widget
         self.tipwindow = None
+        self.label = None
+        self.current_text = ""
 
     def show(self, text, x, y, is_dark=False):
-        if self.tipwindow or not text:
+        if not text:
+            self.hide()
             return
-        self.tipwindow = tw = tk.Toplevel(self.widget)
-        tw.wm_overrideredirect(True)
-        tw.wm_geometry(f"+{x + 14}+{y + 14}")
         bg = "#27272a" if is_dark else "#18181b"
         fg = "#f4f4f5"
-        label = tk.Label(
-            tw, text=text, justify=tk.LEFT,
-            background=bg, foreground=fg,
-            relief=tk.SOLID, borderwidth=1,
-            font=("Consolas", 9), padx=8, pady=5
-        )
-        label.pack()
+        if not self.tipwindow:
+            self.tipwindow = tw = tk.Toplevel(self.widget)
+            tw.wm_overrideredirect(True)
+            self.label = tk.Label(
+                tw, text=text, justify=tk.LEFT,
+                background=bg, foreground=fg,
+                relief=tk.SOLID, borderwidth=1,
+                font=("Consolas", 9), padx=8, pady=5
+            )
+            self.label.pack()
+        else:
+            if self.current_text != text:
+                self.label.config(text=text, background=bg, foreground=fg)
+        self.current_text = text
+        self.tipwindow.wm_geometry(f"+{x + 14}+{y + 14}")
 
     def hide(self):
         if self.tipwindow:
             self.tipwindow.destroy()
             self.tipwindow = None
+            self.label = None
+            self.current_text = ""
 
 
 class MomentoApp:
@@ -111,9 +121,13 @@ class MomentoApp:
         self.today = datetime.date.today()
         self.current_year = self.today.year
         self.selected_date = None
+        self.hovered_date = None
         self.is_dark = False
         self.is_adding_note = False
         self.notes = self.load_notes()
+
+        # Lưu tọa độ bounding box của từng ô ngày: {(y, m, d): (x1, y1, x2, y2)}
+        self.day_boxes = {}
 
         self.themes = {
             "light": {
@@ -124,8 +138,8 @@ class MomentoApp:
                 "border": "#cccccc",
                 "today_bg": "#111111",
                 "today_fg": "#ffffff",
-                "hover_bg": "#eeeeee",
-                "select_bg": "#e0e7ff",
+                "hover_bg": "#eaeaea",
+                "select_bg": "#dbeafe",
                 "btn_bg": "#f3f4f6",
                 "input_bg": "#ffffff",
             },
@@ -148,6 +162,10 @@ class MomentoApp:
         self.font_day_hdr = ("Consolas", 10)
         self.font_day = ("Consolas", 10)
         self.font_ui = ("Consolas", 10)
+
+        # Kích thước chuẩn của 1 Canvas chứa toàn bộ 12 tháng
+        self.cal_w = 640
+        self.cal_h = 695
 
         self.tooltip = ToolTip(self.root)
         self.build_ui()
@@ -195,7 +213,7 @@ class MomentoApp:
 
         # Chú thích 3 màu gạch chân
         legend_frame = tk.Frame(self.top_bar)
-        legend_frame.pack(side=tk.LEFT, padx=28)
+        legend_frame.pack(side=tk.LEFT, padx=26)
         self._make_legend(legend_frame, "#ef4444", "Lễ lớn")
         self._make_legend(legend_frame, "#eab308", "Kỷ niệm")
         self._make_legend(legend_frame, "#38bdf8", "Cá nhân")
@@ -205,17 +223,20 @@ class MomentoApp:
         self.btn_theme.pack(side=tk.RIGHT)
 
         # --- KHUNG CHÍNH ---
-        self.main_container = tk.Frame(self.root, padx=16, pady=6)
+        self.main_container = tk.Frame(self.root, padx=16, pady=4)
         self.main_container.pack(fill=tk.BOTH, expand=True)
 
-        self.cal_frame = tk.Frame(self.main_container)
-        self.cal_frame.pack(side=tk.LEFT)
+        # 1 Canvas duy nhất cho toàn bộ lịch 12 tháng -> Không bao giờ bị lag/đen khi đổi năm
+        self.cal_canvas = tk.Canvas(self.main_container, width=self.cal_w, height=self.cal_h, highlightthickness=0)
+        self.cal_canvas.pack(side=tk.LEFT)
+        self.cal_canvas.bind("<Motion>", self.on_canvas_motion)
+        self.cal_canvas.bind("<Leave>", self.on_canvas_leave)
+        self.cal_canvas.bind("<Button-1>", self.on_canvas_click)
 
         # --- PANEL BÊN PHẢI (Chỉ hiện khi click vào 1 ngày, giống phác thảo) ---
         self.side_panel = tk.Frame(self.main_container, width=240, relief=tk.SOLID, bd=1, padx=10, pady=10)
         self.side_panel.pack_propagate(False)
 
-        # Góc trên trái là dấu '+' nhỏ như hình vẽ tay của bạn
         panel_top = tk.Frame(self.side_panel)
         panel_top.pack(fill=tk.X)
 
@@ -231,7 +252,6 @@ class MomentoApp:
         self.btn_close_panel = tk.Button(panel_top, text="×", font=("Consolas", 11), relief=tk.FLAT, cursor="hand2", command=self.close_side_panel)
         self.btn_close_panel.pack(side=tk.RIGHT)
 
-        # Khung nhập ghi chú trực tiếp (ẩn/hiện khi bấm dấu '+')
         self.inline_input_frame = tk.Frame(self.side_panel, pady=6)
         self.note_entry = tk.Entry(self.inline_input_frame, font=("Consolas", 9), relief=tk.SOLID, bd=1)
         self.note_entry.pack(fill=tk.X, pady=(0, 4))
@@ -241,11 +261,9 @@ class MomentoApp:
         self.btn_save_note = tk.Button(self.inline_input_frame, text="Lưu (Enter)", font=("Consolas", 8), relief=tk.FLAT, cursor="hand2", command=self.confirm_add_note)
         self.btn_save_note.pack(side=tk.RIGHT)
 
-        # Danh sách sự kiện mặc định của ngày
         self.lbl_events_info = tk.Label(self.side_panel, text="", font=("Consolas", 9), justify=tk.LEFT, wraplength=215, anchor="w")
         self.lbl_events_info.pack(fill=tk.X, pady=(8, 6))
 
-        # Danh sách ghi chú cá nhân đã thêm
         self.notes_list_frame = tk.Frame(self.side_panel)
         self.notes_list_frame.pack(fill=tk.BOTH, expand=True)
 
@@ -275,54 +293,74 @@ class MomentoApp:
         return majors, minors, customs
 
     def render_year(self):
-        for widget in self.cal_frame.winfo_children():
-            widget.destroy()
+        c = self.cal_canvas
+        c.delete("all")
+        self.day_boxes.clear()
 
         t = self.themes["dark" if self.is_dark else "light"]
+        c.configure(bg=t["bg"])
         calendar.setfirstweekday(calendar.SUNDAY)
+
+        col_w = 212
+        row_h = 172
+        cell_w = 26
+        cell_h = 22
+        day_abbrs = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"]
 
         for idx in range(12):
             month = idx + 1
-            m_frame = tk.Frame(self.cal_frame, bg=t["bg"], padx=12, pady=8)
-            m_frame.grid(row=idx // 3, column=idx % 3, sticky="n")
+            grid_r = idx // 3
+            grid_c = idx % 3
 
-            tk.Label(m_frame, text=calendar.month_name[month], font=self.font_month, bg=t["bg"], fg=t["fg"]).pack()
+            base_x = grid_c * col_w + 14
+            base_y = grid_r * row_h + 12
 
-            hdr_frame = tk.Frame(m_frame, bg=t["bg"])
-            hdr_frame.pack()
-            for day_abbr in ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"]:
-                tk.Label(hdr_frame, text=day_abbr, width=3, font=self.font_day_hdr, bg=t["bg"], fg=t["sub_fg"]).pack(side=tk.LEFT)
+            # Tên tháng căn giữa 7 cột ngày
+            month_center_x = base_x + (7 * cell_w) / 2
+            c.create_text(month_center_x, base_y, text=calendar.month_name[month], font=self.font_month, fill=t["fg"])
 
-            for week in calendar.monthcalendar(self.current_year, month):
-                w_frame = tk.Frame(m_frame, bg=t["bg"])
-                w_frame.pack()
-                for day in week:
+            # Hàng thứ Su Mo Tu We Th Fr Sa
+            hdr_y = base_y + 20
+            for d_idx, abbr in enumerate(day_abbrs):
+                cx = base_x + d_idx * cell_w + cell_w / 2
+                c.create_text(cx, hdr_y, text=abbr, font=self.font_day_hdr, fill=t["sub_fg"])
+
+            # Các tuần trong tháng
+            month_days = calendar.monthcalendar(self.current_year, month)
+            for w_idx, week in enumerate(month_days):
+                row_y = hdr_y + 18 + w_idx * cell_h
+                for d_idx, day in enumerate(week):
                     if day == 0:
-                        tk.Label(w_frame, text="  ", width=3, font=self.font_day, bg=t["bg"]).pack(side=tk.LEFT)
-                    else:
-                        self.create_day_cell(w_frame, self.current_year, month, day, t)
+                        continue
+                    x1 = base_x + d_idx * cell_w
+                    y1 = row_y - cell_h / 2
+                    x2 = x1 + cell_w
+                    y2 = y1 + cell_h
+                    self.day_boxes[(self.current_year, month, day)] = (x1, y1, x2, y2)
+                    self._draw_day_cell(c, self.current_year, month, day, x1, y1, x2, y2, t)
 
-    def create_day_cell(self, parent, y, m, d, t):
-        cell_w, cell_h = 26, 24
-        canvas = tk.Canvas(parent, width=cell_w, height=cell_h, bg=t["bg"], highlightthickness=0, cursor="hand2")
-        canvas.pack(side=tk.LEFT)
-
+    def _draw_day_cell(self, c, y, m, d, x1, y1, x2, y2, t):
         is_today = (y == self.today.year and m == self.today.month and d == self.today.day)
         is_selected = (self.selected_date == (y, m, d))
-        majors, minors, customs = self.get_date_info(y, m, d)
+        is_hovered = (self.hovered_date == (y, m, d))
 
         if is_today:
-            canvas.create_rectangle(3, 2, cell_w - 3, cell_h - 4, fill=t["today_bg"], outline="")
+            c.create_rectangle(x1 + 3, y1 + 1, x2 - 3, y2 - 3, fill=t["today_bg"], outline="")
             text_color = t["today_fg"]
         elif is_selected:
-            canvas.create_rectangle(2, 1, cell_w - 2, cell_h - 3, fill=t["select_bg"], outline="")
+            c.create_rectangle(x1 + 2, y1 + 1, x2 - 2, y2 - 3, fill=t["select_bg"], outline="")
+            text_color = t["fg"]
+        elif is_hovered:
+            c.create_rectangle(x1 + 2, y1 + 1, x2 - 2, y2 - 3, fill=t["hover_bg"], outline="")
             text_color = t["fg"]
         else:
             text_color = t["fg"]
 
-        canvas.create_text(cell_w // 2, (cell_h - 4) // 2, text=str(d), font=self.font_day, fill=text_color)
+        cx = (x1 + x2) / 2
+        cy = (y1 + y2 - 3) / 2
+        c.create_text(cx, cy, text=str(d), font=self.font_day, fill=text_color)
 
-        # Gạch chân tự chia đều 1, 2 hoặc 3 màu (Đỏ - Vàng - Xanh nhạt)
+        majors, minors, customs = self.get_date_info(y, m, d)
         colors = []
         if majors:
             colors.append("#ef4444")
@@ -332,19 +370,28 @@ class MomentoApp:
             colors.append("#38bdf8")
 
         if colors:
-            y_line = cell_h - 2
-            x_start, x_end = 4, cell_w - 4
-            seg_w = (x_end - x_start) / len(colors)
+            line_y = y2 - 1.5
+            lx1, lx2 = x1 + 4, x2 - 4
+            seg_w = (lx2 - lx1) / len(colors)
             for i, col in enumerate(colors):
-                canvas.create_line(
-                    x_start + i * seg_w, y_line,
-                    x_start + (i + 1) * seg_w, y_line,
-                    fill=col, width=2
-                )
+                c.create_line(lx1 + i * seg_w, line_y, lx1 + (i + 1) * seg_w, line_y, fill=col, width=2)
 
-        def on_enter(event):
-            if not is_today and not is_selected:
-                canvas.configure(bg=t["hover_bg"])
+    def _hit_test(self, x, y):
+        for date_key, (x1, y1, x2, y2) in self.day_boxes.items():
+            if x1 <= x <= x2 and y1 <= y <= y2:
+                return date_key
+        return None
+
+    def on_canvas_motion(self, event):
+        hit = self._hit_test(event.x, event.y)
+        if hit != self.hovered_date:
+            self.hovered_date = hit
+            self.render_year()
+
+        if hit:
+            self.cal_canvas.config(cursor="hand2")
+            y, m, d = hit
+            majors, minors, customs = self.get_date_info(y, m, d)
             lines = [f"Ngày {d:02d} tháng {m:02d} năm {y}"]
             for item in majors:
                 lines.append(f"• {item}")
@@ -353,19 +400,21 @@ class MomentoApp:
             for item in customs:
                 lines.append(f"• {item}")
             self.tooltip.show("\n".join(lines), event.x_root, event.y_root, self.is_dark)
-
-        def on_leave(event):
-            if not is_today and not is_selected:
-                canvas.configure(bg=t["bg"])
+        else:
+            self.cal_canvas.config(cursor="")
             self.tooltip.hide()
 
-        def on_click(event):
-            self.tooltip.hide()
-            self.select_date(y, m, d)
+    def on_canvas_leave(self, event):
+        if self.hovered_date is not None:
+            self.hovered_date = None
+            self.render_year()
+        self.tooltip.hide()
 
-        canvas.bind("<Enter>", on_enter)
-        canvas.bind("<Leave>", on_leave)
-        canvas.bind("<Button-1>", on_click)
+    def on_canvas_click(self, event):
+        hit = self._hit_test(event.x, event.y)
+        if hit:
+            self.tooltip.hide()
+            self.select_date(*hit)
 
     def select_date(self, y, m, d):
         self.selected_date = (y, m, d)
@@ -377,15 +426,12 @@ class MomentoApp:
         if not self.selected_date:
             return
         y, m, d = self.selected_date
-        self.side_panel.pack(side=tk.RIGHT, fill=tk.Y, padx=(12, 0), pady=8)
+        if not self.side_panel.winfo_ismapped():
+            self.side_panel.pack(side=tk.RIGHT, fill=tk.Y, padx=(12, 0), pady=8)
         self.lbl_selected_date.config(text=f"{d:02d}/{m:02d}/{y}")
 
         majors, minors, customs = self.get_date_info(y, m, d)
-        info_lines = []
-        for item in majors:
-            info_lines.append(f"■ {item}")
-        for item in minors:
-            info_lines.append(f"■ {item}")
+        info_lines = [f"■ {item}" for item in majors] + [f"■ {item}" for item in minors]
         self.lbl_events_info.config(text="\n".join(info_lines) if info_lines else "Không có ngày lễ mặc định.")
 
         for w in self.notes_list_frame.winfo_children():
@@ -480,7 +526,7 @@ class MomentoApp:
         self.root.configure(bg=t["bg"])
         self.top_bar.configure(bg=t["bg"])
         self.main_container.configure(bg=t["bg"])
-        self.cal_frame.configure(bg=t["bg"])
+        self.cal_canvas.configure(bg=t["bg"])
 
         for w in [self.btn_prev, self.btn_next, self.btn_today, self.btn_theme]:
             w.configure(bg=t["btn_bg"], fg=t["fg"], activebackground=t["hover_bg"], activeforeground=t["fg"])
